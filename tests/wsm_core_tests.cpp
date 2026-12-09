@@ -27,7 +27,18 @@
     } \
 } while (0)
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--tcg-host-probe") == 0) {
+        // A static WHPX import fails at process startup on ARM64. On x64 it
+        // loads successfully, so check that the loader never mapped it.
+        WSM_CHECK(GetModuleHandleW(L"WinHvPlatform.dll") == nullptr);
+        WSM_CHECK(wsm::core::runtime_emulated());
+        const auto whpx = wsm::core::probe_whpx(true);
+        WSM_CHECK(whpx.failed_step == "emulated");
+        WSM_CHECK(!whpx.partition_create_verified);
+        WSM_CHECK(GetModuleHandleW(L"WinHvPlatform.dll") == nullptr);
+        return 0;
+    }
     std::cout << std::unitbuf;
     std::cout << "[test] 1. Protocol header validation...\n";
     wsm::proto::FrameHeader hdr{};
@@ -40,9 +51,14 @@ int main() {
 
     std::cout << "[test] 2. WHPX live partition verification...\n";
     auto whpx = wsm::core::probe_whpx(true);
-    WSM_CHECK(whpx.dll_present);
-    WSM_CHECK(whpx.hypervisor_present);
-    WSM_CHECK(whpx.partition_create_verified);
+    if (wsm::core::runtime_emulated()) {
+        WSM_CHECK(whpx.failed_step == "emulated");
+        WSM_CHECK(!whpx.partition_create_verified);
+    } else {
+        WSM_CHECK(whpx.dll_present);
+        WSM_CHECK(whpx.hypervisor_present);
+        WSM_CHECK(whpx.partition_create_verified);
+    }
 
     std::cout << "[test] 3. Vulkan & discrete GPU verification...\n";
     auto gpu = wsm::core::probe_primary_gpu();

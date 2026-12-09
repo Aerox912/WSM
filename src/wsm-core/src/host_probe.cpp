@@ -6,10 +6,11 @@
 #include <wrl/client.h>
 
 #include <cstring>
+#include <memory>
 #include <sstream>
+#include <type_traits>
 #include <vector>
 
-#pragma comment(lib, "WinHvPlatform.lib")
 #pragma comment(lib, "dxgi.lib")
 
 namespace wsm::core {
@@ -137,18 +138,34 @@ std::string read_os_version() {
 WhpxCapabilities probe_whpx(bool verify_partition_lifecycle) {
     WhpxCapabilities caps{};
 
-    HMODULE hWhp = LoadLibraryW(L"WinHvPlatform.dll");
-    if (!hWhp) {
-        caps.error_detail = "WinHvPlatform.dll not found. Enable Windows Hypervisor Platform.";
+    if (runtime_emulated()) {
+        caps.error_detail = "The x86-64 guest uses TCG software emulation; WHPX is not used.";
+        caps.failed_step = "emulated";
+        return caps;
+    }
+
+    // WHPX is optional. A normal import would prevent x64 WSM processes from
+    // starting on ARM64 before Windows could reach the TCG selection above.
+    const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> library(
+        LoadLibraryExW(L"WinHvPlatform.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), &FreeLibrary);
+    if (!library) {
+        caps.error_detail = "Unable to load WinHvPlatform.dll. Enable Windows Hypervisor Platform.";
         caps.failed_step = "dll";
         return caps;
     }
     caps.dll_present = true;
-    FreeLibrary(hWhp);
+
+    const auto get_capability = reinterpret_cast<decltype(&WHvGetCapability)>(
+        GetProcAddress(library.get(), "WHvGetCapability"));
+    if (!get_capability) {
+        caps.error_detail = "WinHvPlatform.dll is missing WHvGetCapability.";
+        caps.failed_step = "api";
+        return caps;
+    }
 
     WHV_CAPABILITY cap{};
     UINT32 written = 0;
-    HRESULT hr = WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &cap, sizeof(cap), &written);
+    HRESULT hr = get_capability(WHvCapabilityCodeHypervisorPresent, &cap, sizeof(cap), &written);
     if (FAILED(hr) || !cap.HypervisorPresent) {
         std::ostringstream oss;
         oss << "WHvGetCapability(HypervisorPresent) failed or false (hr=0x"
@@ -160,21 +177,38 @@ WhpxCapabilities probe_whpx(bool verify_partition_lifecycle) {
     caps.hypervisor_present = true;
 
     std::memset(&cap, 0, sizeof(cap));
-    if (SUCCEEDED(WHvGetCapability(WHvCapabilityCodeFeatures, &cap, sizeof(cap), &written))) {
+    if (SUCCEEDED(get_capability(WHvCapabilityCodeFeatures, &cap, sizeof(cap), &written))) {
         caps.features_mask = cap.Features.AsUINT64;
     }
 
     std::memset(&cap, 0, sizeof(cap));
-    if (SUCCEEDED(WHvGetCapability(WHvCapabilityCodeExtendedVmExits, &cap, sizeof(cap), &written))) {
+    if (SUCCEEDED(get_capability(WHvCapabilityCodeExtendedVmExits, &cap, sizeof(cap), &written))) {
         caps.extended_vm_exits_mask = cap.ExtendedVmExits.AsUINT64;
     }
 
     std::memset(&cap, 0, sizeof(cap));
-    if (SUCCEEDED(WHvGetCapability(WHvCapabilityCodeProcessorVendor, &cap, sizeof(cap), &written))) {
+    if (SUCCEEDED(get_capability(WHvCapabilityCodeProcessorVendor, &cap, sizeof(cap), &written))) {
         caps.processor_vendor = static_cast<uint32_t>(cap.ProcessorVendor);
     }
 
     if (verify_partition_lifecycle) {
+        const auto create_partition = reinterpret_cast<decltype(&WHvCreatePartition)>(
+            GetProcAddress(library.get(), "WHvCreatePartition"));
+        const auto set_property = reinterpret_cast<decltype(&WHvSetPartitionProperty)>(
+            GetProcAddress(library.get(), "WHvSetPartitionProperty"));
+        const auto setup_partition = reinterpret_cast<decltype(&WHvSetupPartition)>(
+            GetProcAddress(library.get(), "WHvSetupPartition"));
+        const auto create_vcpu = reinterpret_cast<decltype(&WHvCreateVirtualProcessor)>(
+            GetProcAddress(library.get(), "WHvCreateVirtualProcessor"));
+        const auto delete_vcpu = reinterpret_cast<decltype(&WHvDeleteVirtualProcessor)>(
+            GetProcAddress(library.get(), "WHvDeleteVirtualProcessor"));
+        const auto delete_partition = reinterpret_cast<decltype(&WHvDeletePartition)>(
+            GetProcAddress(library.get(), "WHvDeletePartition"));
+        if (!create_partition || !set_property || !setup_partition || !create_vcpu || !delete_vcpu || !delete_partition) {
+            caps.error_detail = "WinHvPlatform.dll is missing a required partition API.";
+            caps.failed_step = "api";
+            return caps;
+        }
         auto failed = [&](const char* step, HRESULT code) {
             std::ostringstream oss;
             oss << step << " failed (hr=0x" << std::hex << static_cast<uint32_t>(code) << ")";
@@ -182,18 +216,18 @@ WhpxCapabilities probe_whpx(bool verify_partition_lifecycle) {
             caps.failed_step = "partition";
         };
         WHV_PARTITION_HANDLE partition = nullptr;
-        hr = WHvCreatePartition(&partition);
+        hr = create_partition(&partition);
         if (SUCCEEDED(hr) && partition != nullptr) {
             WHV_PARTITION_PROPERTY prop{};
             prop.ProcessorCount = 1;
-            hr = WHvSetPartitionProperty(partition, WHvPartitionPropertyCodeProcessorCount, &prop, sizeof(prop));
+            hr = set_property(partition, WHvPartitionPropertyCodeProcessorCount, &prop, sizeof(prop));
             if (SUCCEEDED(hr)) {
-                hr = WHvSetupPartition(partition);
+                hr = setup_partition(partition);
                 if (SUCCEEDED(hr)) {
-                    hr = WHvCreateVirtualProcessor(partition, 0, 0);
+                    hr = create_vcpu(partition, 0, 0);
                     if (SUCCEEDED(hr)) {
                         caps.partition_create_verified = true;
-                        WHvDeleteVirtualProcessor(partition, 0);
+                        delete_vcpu(partition, 0);
                     } else {
                         failed("WHvCreateVirtualProcessor", hr);
                     }
@@ -203,7 +237,7 @@ WhpxCapabilities probe_whpx(bool verify_partition_lifecycle) {
             } else {
                 failed("WHvSetPartitionProperty(ProcessorCount)", hr);
             }
-            WHvDeletePartition(partition);
+            delete_partition(partition);
         } else {
             failed("WHvCreatePartition", hr);
         }
@@ -226,6 +260,7 @@ bool runtime_emulated() {
 
 std::string whpx_unavailable_message(const WhpxCapabilities& caps) {
     if (caps.hypervisor_present && caps.partition_create_verified) return "";
+    if (caps.failed_step == "emulated" || caps.failed_step == "api") return caps.error_detail;
     if (caps.failed_step == "dll")
         return "Windows Hypervisor Platform is turned off. Turn on \"Windows Hypervisor Platform\" and \"Virtual Machine Platform\" "
                "in Windows Features (Turn Windows features on or off), then restart Windows.";

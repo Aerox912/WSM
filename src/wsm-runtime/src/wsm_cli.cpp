@@ -161,7 +161,8 @@ int main(int argc, char** argv) {
     if (cmd == "doctor") {
         auto report = wsm::core::probe_host_system(wsm::core::resolve_wsm_root() + "");
         std::cout << wsm::core::host_report_to_json(report) << "\n";
-        return (report.whpx.partition_create_verified && report.primary_gpu.vulkan_supported) ? 0 : 1;
+        const bool cpu_ready = wsm::core::runtime_emulated() || report.whpx.partition_create_verified;
+        return (cpu_ready && report.primary_gpu.vulkan_supported) ? 0 : 1;
     }
 
     if (cmd == "vm-cmd") {

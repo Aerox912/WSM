@@ -13,7 +13,7 @@ struct WhpxCapabilities {
     uint64_t extended_vm_exits_mask = 0;
     uint32_t processor_vendor = 0;
     std::string error_detail;
-    // Which check failed: "dll", "hypervisor", "partition" or "" (ready).
+    // "emulated" when skipped, otherwise "dll", "api", "hypervisor", "partition" or "" (ready).
     std::string failed_step;
 };
 

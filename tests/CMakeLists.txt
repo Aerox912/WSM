@@ -6,6 +6,8 @@ target_link_libraries(wsm_core_tests PRIVATE
     wsm-appman
 )
 add_test(NAME wsm_core_tests COMMAND wsm_core_tests)
+add_test(NAME wsm_tcg_host_probe_tests COMMAND wsm_core_tests --tcg-host-probe)
+set_tests_properties(wsm_tcg_host_probe_tests PROPERTIES ENVIRONMENT "REIMS_ACCEL=tcg")
 
 add_executable(wsm_app_sync_tests wsm_app_sync_tests.cpp ../src/wsm-runtime/src/runtime_password.cpp)
 target_link_libraries(wsm_app_sync_tests PRIVATE wsm-appman)
